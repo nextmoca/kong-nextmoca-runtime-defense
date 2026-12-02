@@ -897,12 +897,27 @@ local function refuses_ambiguous_gemini_parts_without_partial_transformation()
     assert_equal("function_response_not_supported", parsed.reason)
   end
 
-  local parsed = assert(gemini.parse([[{"contents": [
-    {"role": "user", "parts": [{"text": "Earlier context", "functionResponse": {"name": "lookup", "response": {"output": "H7K2"}}}]},
-    {"role": "user", "parts": [{"text": "What happened?"}]}
-  ]}]]))
-  assert_equal(false, parsed.supported)
-  assert_equal("invalid_content_part", parsed.reason)
+  local mixed_parts = {
+    [[{"text": "Earlier context", "functionResponse": {"name": "lookup", "response": {"output": "H7K2"}}}]],
+    [[{"text": "Earlier context", "functionCall": {"name": "lookup", "args": {}}}]],
+  }
+  for _, part in ipairs(mixed_parts) do
+    local parsed = assert(gemini.parse([[{"contents": [{"role": "model", "parts": []] .. part .. [[]},
+      {"role": "user", "parts": [{"text": "What happened?"}]}]}]]))
+    assert_equal(false, parsed.supported)
+    assert_equal("invalid_content_part", parsed.reason)
+  end
+
+  local results = {
+    [[{"codeExecutionResult": []}]],
+    [[{"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": {"value": "150"}}}]],
+  }
+  for _, part in ipairs(results) do
+    local parsed = assert(gemini.parse([[{"contents": [{"role": "user", "parts": [{"text": "Compute the total."}]},
+      {"role": "model", "parts": []] .. part .. [[]}]}]]))
+    assert_equal(false, parsed.supported)
+    assert_equal("code_execution_result_not_supported", parsed.reason)
+  end
 end
 
 local function preserves_empty_arrays_when_rewriting()

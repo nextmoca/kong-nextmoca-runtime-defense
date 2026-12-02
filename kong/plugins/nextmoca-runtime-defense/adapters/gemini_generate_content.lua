@@ -17,6 +17,17 @@ local source_kinds = {
   ["function"] = "tool",
 }
 
+-- The Part `data` fields; a part carries exactly one of them.
+local part_data_fields = {
+  "text",
+  "inlineData",
+  "functionCall",
+  "functionResponse",
+  "fileData",
+  "executableCode",
+  "codeExecutionResult",
+}
+
 local function unsupported(reason)
   return { supported = false, reason = reason, adapter = Adapter }, nil
 end
@@ -75,7 +86,7 @@ local function records_for_content(content_index, content)
       return nil, nil, "invalid_content_part"
     end
     local data_fields = 0
-    for _, field in ipairs({ "text", "functionResponse", "codeExecutionResult" }) do
+    for _, field in ipairs(part_data_fields) do
       if not Common.is_null(part[field]) then
         data_fields = data_fields + 1
       end
@@ -105,7 +116,8 @@ local function records_for_content(content_index, content)
       records[#records + 1] = record
     elseif not Common.is_null(part.codeExecutionResult) then
       local result = part.codeExecutionResult
-      if type(result) ~= "table" then
+      if type(result) ~= "table" or Common.is_array(result)
+        or not (Common.is_null(result.output) or type(result.output) == "string") then
         return nil, nil, "code_execution_result_not_supported"
       end
       if type(result.output) == "string" then

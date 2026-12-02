@@ -5,50 +5,100 @@ local Adapter = {
   OMITTED_CONTEXT_MARKER = "[Next Moca omitted nonessential context for this request.]",
 }
 
+local record_kinds = {
+  user = "user_input",
+  model = "llm_response",
+  ["function"] = "tool_result",
+}
+
+local source_kinds = {
+  user = "user",
+  model = "unknown",
+  ["function"] = "tool",
+}
+
 local function unsupported(reason)
   return { supported = false, reason = reason, adapter = Adapter }, nil
 end
 
-local function text_only_part(part)
-  if type(part) ~= "table" or type(part.text) ~= "string" then
-    return false
-  end
-  for key in pairs(part) do
-    if key ~= "text" then
-      return false
-    end
-  end
-  return true
+local function part_source(content_index, part_index)
+  return "gemini.contents[" .. content_index .. "].parts[" .. part_index .. "]"
 end
 
+-- The model reads a functionResponse as its `response` object. When that
+-- object carries a string `output`, the record is just that string;
+-- otherwise the record is the JSON encoding of the whole object.
+local function function_response_record(content_index, part_index, function_response)
+  local response = function_response.response
+  if Common.is_null(response) then
+    return nil, nil
+  end
+  if type(response) ~= "table" or Common.is_array(response) and next(response) ~= nil then
+    return nil, "function_response_not_supported"
+  end
+
+  local record = {
+    id = "content-" .. content_index .. "-part-" .. part_index,
+    kind = "tool_result",
+    source_kind = "tool",
+  }
+  if type(response.output) == "string" then
+    record.source = part_source(content_index, part_index) .. ".functionResponse.response.output"
+    record.text = response.output
+    record.path = { "contents", content_index, "parts", part_index, "functionResponse", "response", "output" }
+    return record, nil
+  end
+
+  local encoded, encode_err = Common.encode(response)
+  if not encoded then
+    return nil, encode_err
+  end
+  record.source = part_source(content_index, part_index) .. ".functionResponse.response"
+  record.text = encoded
+  record.path = { "contents", content_index, "parts", part_index, "functionResponse" }
+  record.whole_response = true
+  return record, nil
+end
+
+-- Text parts and functionResponse parts become records. Thought parts,
+-- functionCall, inlineData, fileData and other parts are left unchanged.
 local function records_for_content(content_index, content)
-  if type(content) ~= "table" or (content.role ~= "user" and content.role ~= "model") then
+  if type(content) ~= "table" or Common.is_null(content) or not record_kinds[content.role] then
     return nil, nil, "invalid_content_shape"
   end
-  if type(content.parts) ~= "table" then
+  if type(content.parts) ~= "table" or Common.is_null(content.parts) then
     return nil, nil, "content_parts_not_supported"
   end
 
   local records = {}
   local task_fragments = {}
   for part_index, part in ipairs(content.parts) do
-    if not text_only_part(part) then
-      return nil, nil, "content_part_not_supported"
+    if type(part) ~= "table" or Common.is_null(part) then
+      return nil, nil, "invalid_content_part"
     end
-    records[#records + 1] = {
-      id = "content-" .. content_index .. "-part-" .. part_index,
-      kind = content.role == "model" and "llm_response" or "user_input",
-      source = "gemini.contents[" .. content_index .. "].parts[" .. part_index .. "]",
-      source_kind = content.role == "model" and "unknown" or "user",
-      text = part.text,
-      content_index = content_index,
-      part_index = part_index,
-    }
-    if Common.has_text(part.text) then
+    if type(part.text) == "string" and part.thought ~= true then
+      records[#records + 1] = {
+        id = "content-" .. content_index .. "-part-" .. part_index,
+        kind = record_kinds[content.role],
+        source = part_source(content_index, part_index),
+        source_kind = source_kinds[content.role],
+        text = part.text,
+        path = { "contents", content_index, "parts", part_index, "text" },
+        authored = true,
+      }
       task_fragments[#task_fragments + 1] = part.text
+    elseif not Common.is_null(part.functionResponse) then
+      if type(part.functionResponse) ~= "table" then
+        return nil, nil, "function_response_not_supported"
+      end
+      local record, record_err = function_response_record(content_index, part_index, part.functionResponse)
+      if record_err then
+        return nil, nil, record_err
+      end
+      records[#records + 1] = record
     end
   end
-  return records, table.concat(task_fragments, "\n"), nil
+  return records, Common.join_text(task_fragments), nil
 end
 
 function Adapter.parse(raw)
@@ -56,7 +106,7 @@ function Adapter.parse(raw)
   if not body then
     return nil, decode_err
   end
-  if type(body.contents) ~= "table" then
+  if type(body.contents) ~= "table" or Common.is_null(body.contents) then
     return unsupported("contents_not_supported")
   end
 
@@ -69,6 +119,7 @@ function Adapter.parse(raw)
       return unsupported(content_err)
     end
     content_records[content_index] = records
+    -- A user turn that only carries functionResponse parts is not the task.
     if content.role == "user" and Common.has_text(content_text) then
       task_index = content_index
       task_prompt = content_text
@@ -78,10 +129,14 @@ function Adapter.parse(raw)
     return unsupported("task_not_found")
   end
 
+  -- Every text other than the task becomes a candidate record, including
+  -- function responses that follow the task.
   local records = {}
-  for content_index = 1, task_index - 1 do
+  for content_index = 1, #content_records do
     for _, record in ipairs(content_records[content_index]) do
-      records[#records + 1] = record
+      if not (content_index == task_index and record.authored) then
+        records[#records + 1] = record
+      end
     end
   end
 
@@ -99,6 +154,20 @@ function Adapter.candidate_count(parsed)
   return #parsed.records
 end
 
+-- A whole-response record takes the replacement as the new `response` when
+-- it is a JSON object, and otherwise wraps it as `{"output": replacement}`.
+local function write_record(rewritten, record, replacement)
+  if not record.whole_response then
+    Common.set_path(rewritten, record.path, replacement)
+    return
+  end
+  local function_response = rewritten
+  for _, key in ipairs(record.path) do
+    function_response = function_response[key]
+  end
+  function_response.response = Common.decode_json_object(replacement) or { output = replacement }
+end
+
 function Adapter.rewrite_selected(parsed, excerpts)
   if not parsed.supported then
     return nil, "unsupported_request"
@@ -106,15 +175,7 @@ function Adapter.rewrite_selected(parsed, excerpts)
   if type(excerpts) ~= "table" then
     return nil, "invalid_excerpts"
   end
-
-  local rewritten = Common.deep_copy(parsed.body)
-  for _, record in ipairs(parsed.records) do
-    local excerpt = excerpts[record.id]
-    rewritten.contents[record.content_index].parts[record.part_index].text = Common.has_text(excerpt)
-      and excerpt
-      or Adapter.OMITTED_CONTEXT_MARKER
-  end
-  return Common.encode(rewritten)
+  return Common.rewrite_records(parsed, excerpts, Adapter.OMITTED_CONTEXT_MARKER, write_record)
 end
 
 function Adapter.rewrite_single_candidate(parsed, rendered_context)

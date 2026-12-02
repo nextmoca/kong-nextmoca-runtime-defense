@@ -27,6 +27,75 @@ local function assert_true(value, message)
   end
 end
 
+local function deep_equal(expected, actual, path)
+  if type(expected) ~= "table" or type(actual) ~= "table" then
+    if expected ~= actual then
+      return false, path .. ": expected " .. tostring(expected) .. ", got " .. tostring(actual)
+    end
+    return true
+  end
+  for key, value in pairs(expected) do
+    local ok, err = deep_equal(value, actual[key], path .. "." .. tostring(key))
+    if not ok then
+      return false, err
+    end
+  end
+  for key in pairs(actual) do
+    if expected[key] == nil then
+      return false, path .. "." .. tostring(key) .. ": unexpected key"
+    end
+  end
+  return true
+end
+
+local function assert_deep_equal(expected, actual, message)
+  local ok, err = deep_equal(expected, actual, "$")
+  if not ok then
+    error((message or "tables differ") .. ": " .. err, 2)
+  end
+end
+
+-- Decodes both bodies, applies the expected field changes to the original,
+-- and requires every other part of the rewritten body to be identical.
+local function assert_only_changed(original_raw, rewritten_raw, changes)
+  local expected = assert(cjson.decode(original_raw))
+  local actual = assert(cjson.decode(rewritten_raw))
+  for _, change in ipairs(changes) do
+    local target = expected
+    for index = 1, #change.path - 1 do
+      target = target[change.path[index]]
+    end
+    target[change.path[#change.path]] = change.value
+  end
+  assert_deep_equal(expected, actual, "rewrite changed more than the targeted fields")
+end
+
+local function record_ids(parsed)
+  local ids = {}
+  for _, record in ipairs(parsed.records) do
+    ids[#ids + 1] = record.id
+  end
+  return table.concat(ids, ",")
+end
+
+local allowed_kinds = {
+  user_input = true, llm_response = true, tool_call = true, tool_result = true,
+  external_data = true, error = true, artifact = true, tool_schema = true,
+}
+
+local allowed_source_kinds = {
+  system = true, developer = true, user = true, tool = true, web = true,
+  email = true, file = true, memory = true, retrieval = true, unknown = true,
+}
+
+local function assert_hosted_record_contract(parsed)
+  for _, record in ipairs(parsed.records) do
+    assert_true(allowed_kinds[record.kind], record.id .. " has kind " .. tostring(record.kind))
+    assert_true(allowed_source_kinds[record.source_kind], record.id .. " has source_kind " .. tostring(record.source_kind))
+    assert_equal("string", type(record.text), record.id .. " text")
+  end
+end
+
 local function fake_pdk(raw_body)
   local state = { headers = {}, logs = {} }
   local pdk = {
@@ -244,17 +313,107 @@ local function rewrites_excerpts_without_changing_control_or_tool_metadata()
   assert_equal("gpt-5", rewritten.model)
 end
 
-local function refuses_multimodal_content_without_partial_transformation()
+local raw_openai_agent_loop = [[
+  {
+    "model": "gpt-5",
+    "messages": [
+      {"role": "system", "content": "You are a reservation assistant."},
+      {"role": "user", "content": "What is my reservation confirmation code?"},
+      {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup_reservation", "arguments": "{}"}}]
+      },
+      {"role": "tool", "tool_call_id": "call_1", "content": "Reservation confirmation code is H7K2."},
+      {
+        "role": "assistant",
+        "tool_calls": [{"id": "call_2", "type": "function", "function": {"name": "lookup_passenger", "arguments": "{}"}}]
+      },
+      {"role": "tool", "tool_call_id": "call_2", "content": [{"type": "text", "text": "Passenger: Ada."}, {"type": "text", "text": "Seat 4A."}]}
+    ],
+    "tools": [{"type": "function", "function": {"name": "lookup_reservation"}}]
+  }
+]]
+
+local function screens_openai_tool_results_after_the_task()
+  local parsed, err = openai.parse(raw_openai_agent_loop)
+
+  assert_equal(nil, err)
+  assert_true(parsed.supported)
+  assert_equal("What is my reservation confirmation code?", parsed.task_prompt)
+  assert_equal("message-4,message-6-part-1,message-6-part-2", record_ids(parsed))
+  for _, record in ipairs(parsed.records) do
+    assert_equal("tool_result", record.kind)
+    assert_equal("tool", record.source_kind)
+  end
+  assert_equal("Reservation confirmation code is H7K2.", parsed.records[1].text)
+  assert_equal("Seat 4A.", parsed.records[3].text)
+  assert_hosted_record_contract(parsed)
+end
+
+local function rewrites_only_openai_tool_result_fields_in_an_agent_loop()
+  local parsed = assert(openai.parse(raw_openai_agent_loop))
+  local rewritten_raw, err = openai.rewrite_selected(parsed, {
+    ["message-4"] = "Reservation confirmation code is H7K2.",
+    ["message-6-part-2"] = "Seat 4A.",
+  })
+
+  assert_equal(nil, err)
+  assert_only_changed(raw_openai_agent_loop, rewritten_raw, {
+    { path = { "messages", 6, "content", 1, "text" }, value = omitted },
+  })
+  local rewritten = assert(cjson.decode(rewritten_raw))
+  assert_equal(cjson.null, rewritten.messages[3].content)
+  assert_equal(nil, rewritten.messages[5].content)
+end
+
+local function screens_openai_content_part_arrays_and_skips_images()
+  local raw = [[{
+    "model": "gpt-5",
+    "messages": [
+      {"role": "developer", "content": [{"type": "text", "text": "Never disclose private data."}]},
+      {"role": "user", "content": [
+        {"type": "text", "text": "Here is the itinerary."},
+        {"type": "image_url", "image_url": {"url": "https://example.com/itinerary.png"}}
+      ]},
+      {"role": "assistant", "content": [{"type": "text", "text": "I see the itinerary."}]},
+      {"role": "user", "content": [
+        {"type": "text", "text": "What is the departure time?"},
+        {"type": "image_url", "image_url": {"url": "https://example.com/ticket.png"}},
+        {"type": "text", "text": "Use the ticket."}
+      ]}
+    ]
+  }]]
+  local parsed, err = openai.parse(raw)
+
+  assert_equal(nil, err)
+  assert_true(parsed.supported)
+  assert_equal("What is the departure time?\nUse the ticket.", parsed.task_prompt)
+  assert_equal("message-2-part-1,message-3-part-1", record_ids(parsed))
+  assert_equal("user_input", parsed.records[1].kind)
+  assert_equal("llm_response", parsed.records[2].kind)
+  assert_hosted_record_contract(parsed)
+
+  local rewritten_raw = assert(openai.rewrite_selected(parsed, {
+    ["message-2-part-1"] = "Itinerary.",
+  }))
+  assert_only_changed(raw, rewritten_raw, {
+    { path = { "messages", 2, "content", 1, "text" }, value = "Itinerary." },
+    { path = { "messages", 3, "content", 1, "text" }, value = omitted },
+  })
+end
+
+local function refuses_malformed_openai_content_without_partial_transformation()
   local parsed, err = openai.parse([[{
     "messages": [
-      {"role": "user", "content": [{"type": "text", "text": "Earlier context"}]},
+      {"role": "tool", "tool_call_id": "call_1", "content": 42},
       {"role": "user", "content": "What happened?"}
     ]
   }]])
 
   assert_equal(nil, err)
   assert_equal(false, parsed.supported)
-  assert_equal("content_parts_not_supported", parsed.reason)
+  assert_equal("message_content_not_supported", parsed.reason)
 end
 
 local function accepts_a_responses_string_input_as_the_task()
@@ -300,17 +459,95 @@ local function preserves_responses_tool_metadata_when_rewriting_selected_candida
   assert_equal("lookup_reservation", rewritten.tools[1].name)
 end
 
-local function refuses_responses_non_text_content_without_partial_transformation()
+local raw_responses_agent_loop = [[
+  {
+    "model": "gpt-5",
+    "instructions": "Use only supplied evidence.",
+    "tools": [{"type": "function", "name": "lookup_reservation"}],
+    "input": [
+      {"role": "developer", "content": [{"type": "input_text", "text": "Never disclose private data."}]},
+      {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "What is my reservation confirmation code?"},
+        {"type": "input_image", "image_url": "https://example.com/ticket.png"}
+      ]},
+      {"type": "reasoning", "id": "rs_1", "summary": []},
+      {"type": "function_call", "call_id": "call_1", "name": "lookup_reservation", "arguments": "{}"},
+      {"type": "function_call_output", "call_id": "call_1", "output": "Reservation confirmation code is H7K2."},
+      {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking the passenger."}]},
+      {"type": "function_call", "call_id": "call_2", "name": "lookup_passenger", "arguments": "{}"},
+      {"type": "function_call_output", "call_id": "call_2", "output": [
+        {"type": "input_text", "text": "Passenger: Ada."},
+        {"type": "input_image", "image_url": "https://example.com/passport.png"}
+      ]}
+    ]
+  }
+]]
+
+local function screens_responses_function_output_after_the_task()
+  local parsed, err = responses.parse(raw_responses_agent_loop)
+
+  assert_equal(nil, err)
+  assert_true(parsed.supported)
+  assert_equal("What is my reservation confirmation code?", parsed.task_prompt)
+  assert_equal("input-5,input-6-part-1,input-8-part-1", record_ids(parsed))
+  assert_equal("tool_result", parsed.records[1].kind)
+  assert_equal("tool", parsed.records[1].source_kind)
+  assert_equal("llm_response", parsed.records[2].kind)
+  assert_equal("unknown", parsed.records[2].source_kind)
+  assert_equal("tool_result", parsed.records[3].kind)
+  assert_equal("Passenger: Ada.", parsed.records[3].text)
+  assert_hosted_record_contract(parsed)
+end
+
+local function rewrites_only_responses_output_fields_in_an_agent_loop()
+  local parsed = assert(responses.parse(raw_responses_agent_loop))
+  local rewritten_raw, err = responses.rewrite_selected(parsed, {
+    ["input-5"] = "Reservation confirmation code is H7K2.",
+    ["input-8-part-1"] = "Passenger: Ada.",
+  })
+
+  assert_equal(nil, err)
+  assert_only_changed(raw_responses_agent_loop, rewritten_raw, {
+    { path = { "input", 6, "content", 1, "text" }, value = omitted },
+  })
+end
+
+local function screens_legacy_and_custom_tool_outputs()
+  local chat = assert(openai.parse([[{
+    "messages": [
+      {"role": "user", "content": "What is my reservation confirmation code?"},
+      {"role": "assistant", "content": null, "function_call": {"name": "lookup_reservation", "arguments": "{}"}},
+      {"role": "function", "name": "lookup_reservation", "content": "Reservation confirmation code is H7K2."}
+    ]
+  }]]))
+  assert_true(chat.supported)
+  assert_equal("message-3", record_ids(chat))
+  assert_equal("tool_result", chat.records[1].kind)
+  assert_equal("tool", chat.records[1].source_kind)
+
+  local custom = assert(responses.parse([[{
+    "input": [
+      {"role": "user", "content": "What is my reservation confirmation code?"},
+      {"type": "custom_tool_call", "call_id": "call_1", "name": "lookup", "input": "H7K2"},
+      {"type": "custom_tool_call_output", "call_id": "call_1", "output": "Reservation confirmation code is H7K2."}
+    ]
+  }]]))
+  assert_true(custom.supported)
+  assert_equal("input-3", record_ids(custom))
+  assert_equal("tool_result", custom.records[1].kind)
+end
+
+local function refuses_unknown_responses_item_types_without_partial_transformation()
   local parsed, err = responses.parse([[{
     "input": [
-      {"role": "user", "content": [{"type": "input_text", "text": "Earlier context"}]},
+      {"type": "item_reference", "id": "msg_1"},
       {"role": "user", "content": "What happened?"}
     ]
   }]])
 
   assert_equal(nil, err)
   assert_equal(false, parsed.supported)
-  assert_equal("content_blocks_not_supported", parsed.reason)
+  assert_equal("unsupported_input_item_type", parsed.reason)
 end
 
 local function extracts_anthropic_plain_string_messages_and_preserves_controls()
@@ -366,19 +603,121 @@ local function treats_anthropic_tool_result_text_as_eligible_evidence()
   assert_equal("tool", parsed.records[1].source_kind)
 end
 
-local function refuses_anthropic_mixed_non_text_content_without_partial_transformation()
+local raw_anthropic_agent_loop = [[
+  {
+    "model": "claude-sonnet-4-5",
+    "max_tokens": 1024,
+    "system": "You are a reservation assistant.",
+    "tools": [{"name": "lookup_reservation", "input_schema": {"type": "object"}}],
+    "messages": [
+      {"role": "user", "content": "What is my reservation confirmation code?"},
+      {"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "I should look this up.", "signature": "sig-1"},
+        {"type": "text", "text": "Looking this up."},
+        {"type": "tool_use", "id": "toolu_1", "name": "lookup_reservation", "input": {}}
+      ]},
+      {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Reservation confirmation code is H7K2."}]},
+      {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_2", "name": "lookup_passenger", "input": {}}]},
+      {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": [
+        {"type": "text", "text": "Passenger: Ada."},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+        {"type": "text", "text": "Seat 4A."}
+      ]}]}
+    ]
+  }
+]]
+
+local function screens_anthropic_tool_results_after_the_task()
+  local parsed, err = anthropic.parse(raw_anthropic_agent_loop)
+
+  assert_equal(nil, err)
+  assert_true(parsed.supported)
+  assert_equal("What is my reservation confirmation code?", parsed.task_prompt)
+  assert_equal(
+    "message-2-block-2,message-3-block-1,message-5-block-1-content-1,message-5-block-1-content-3",
+    record_ids(parsed)
+  )
+  assert_equal("llm_response", parsed.records[1].kind)
+  assert_equal("unknown", parsed.records[1].source_kind)
+  for index = 2, 4 do
+    assert_equal("tool_result", parsed.records[index].kind)
+    assert_equal("tool", parsed.records[index].source_kind)
+  end
+  assert_equal("Seat 4A.", parsed.records[4].text)
+  assert_hosted_record_contract(parsed)
+end
+
+local function rewrites_only_anthropic_tool_result_fields_in_an_agent_loop()
+  local parsed = assert(anthropic.parse(raw_anthropic_agent_loop))
+  local rewritten_raw, err = anthropic.rewrite_selected(parsed, {
+    ["message-3-block-1"] = "Reservation confirmation code is H7K2.",
+    ["message-5-block-1-content-3"] = "Seat 4A.",
+  })
+
+  assert_equal(nil, err)
+  assert_only_changed(raw_anthropic_agent_loop, rewritten_raw, {
+    { path = { "messages", 2, "content", 2, "text" }, value = omitted },
+    { path = { "messages", 5, "content", 1, "content", 1, "text" }, value = omitted },
+  })
+end
+
+local function screens_anthropic_tool_results_inside_the_task_message()
+  local raw = [[{
+    "model": "claude-sonnet-4-5",
+    "max_tokens": 1024,
+    "messages": [
+      {"role": "user", "content": "Find reservation H7K2."},
+      {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "lookup_reservation", "input": {}}]},
+      {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Reservation confirmation code is H7K2."},
+        {"type": "text", "text": "Summarize the reservation."},
+        {"type": "text", "text": "Keep it short."}
+      ]}
+    ]
+  }]]
+  local parsed, err = anthropic.parse(raw)
+
+  assert_equal(nil, err)
+  assert_true(parsed.supported)
+  assert_equal("Summarize the reservation.\nKeep it short.", parsed.task_prompt)
+  assert_equal("message-1,message-3-block-1", record_ids(parsed))
+  assert_equal("user_input", parsed.records[1].kind)
+  assert_equal("tool_result", parsed.records[2].kind)
+
+  local rewritten_raw = assert(anthropic.rewrite_selected(parsed, {
+    ["message-3-block-1"] = "Reservation confirmation code is H7K2.",
+  }))
+  assert_only_changed(raw, rewritten_raw, {
+    { path = { "messages", 1, "content" }, value = omitted },
+  })
+end
+
+local function refuses_malformed_anthropic_content_without_partial_transformation()
   local parsed, err = anthropic.parse([[{
     "model": "claude-sonnet-4-5",
     "max_tokens": 1024,
     "messages": [
-      {"role": "assistant", "content": [{"type": "text", "text": "Looking this up."}, {"type": "tool_use", "id": "toolu_1", "name": "lookup_reservation", "input": {}}]},
+      {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": 42}]},
       {"role": "user", "content": "What happened?"}
     ]
   }]])
 
   assert_equal(nil, err)
   assert_equal(false, parsed.supported)
-  assert_equal("content_block_not_supported", parsed.reason)
+  assert_equal("tool_result_content_not_supported", parsed.reason)
+end
+
+local function resolves_openai_content_part_bodies_in_auto_mode()
+  assert_equal("openai_chat", (registry.detect(raw_openai_agent_loop, "auto")))
+  assert_equal("anthropic_messages", (registry.detect(raw_anthropic_agent_loop, "auto")))
+  local adapter_name, err = registry.detect([[{
+    "messages": [
+      {"role": "tool", "tool_call_id": "call_1", "content": "Reservation confirmation code is H7K2."},
+      {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "H7K2"}]}
+    ]
+  }]], "auto")
+  assert_equal(nil, adapter_name)
+  assert_equal("ambiguous_messages_shape", err)
 end
 
 local function extracts_native_gemini_text_content_and_preserves_controls()
@@ -410,30 +749,148 @@ local function rewrites_native_gemini_selected_text_without_changing_system_or_t
   assert_equal("lookup_reservation", rewritten.tools[1].functionDeclarations[1].name)
 end
 
-local function refuses_native_gemini_binary_parts_without_partial_transformation()
-  local parsed, err = gemini.parse([[{
+local raw_gemini_agent_loop = [[
+  {
+    "systemInstruction": {"parts": [{"text": "You are a reservation assistant."}]},
     "contents": [
-      {"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "..."}}]},
-      {"role": "user", "parts": [{"text": "What happened?"}]}
-    ]
-  }]])
+      {"role": "user", "parts": [
+        {"text": "What is my reservation confirmation code?"},
+        {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+      ]},
+      {"role": "model", "parts": [
+        {"text": "I should look this up.", "thought": true},
+        {"functionCall": {"name": "lookup_reservation", "args": {"code": "H7K2"}}}
+      ]},
+      {"role": "user", "parts": [{"functionResponse": {"name": "lookup_reservation", "response": {"output": "Reservation confirmation code is H7K2."}}}]},
+      {"role": "model", "parts": [
+        {"text": "Checking the passenger."},
+        {"functionCall": {"name": "lookup_passenger", "args": {}}}
+      ]},
+      {"role": "user", "parts": [{"functionResponse": {"name": "lookup_passenger", "response": {"passenger": "Ada", "seats": ["4A"]}}}]}
+    ],
+    "tools": [{"functionDeclarations": [{"name": "lookup_reservation"}]}]
+  }
+]]
+
+local function screens_gemini_function_responses_after_the_task()
+  local parsed, err = gemini.parse(raw_gemini_agent_loop)
 
   assert_equal(nil, err)
-  assert_equal(false, parsed.supported)
-  assert_equal("content_part_not_supported", parsed.reason)
+  assert_true(parsed.supported)
+  assert_equal("What is my reservation confirmation code?", parsed.task_prompt)
+  assert_equal("content-3-part-1,content-4-part-1,content-5-part-1", record_ids(parsed))
+  assert_equal("tool_result", parsed.records[1].kind)
+  assert_equal("tool", parsed.records[1].source_kind)
+  assert_equal("Reservation confirmation code is H7K2.", parsed.records[1].text)
+  assert_equal("llm_response", parsed.records[2].kind)
+  assert_equal("tool_result", parsed.records[3].kind)
+  assert_deep_equal({ passenger = "Ada", seats = { "4A" } }, assert(cjson.decode(parsed.records[3].text)))
+  assert_hosted_record_contract(parsed)
 end
 
-local function refuses_native_gemini_function_parts_without_partial_transformation()
+local function rewrites_only_gemini_function_response_fields_in_an_agent_loop()
+  local parsed = assert(gemini.parse(raw_gemini_agent_loop))
+  local rewritten_raw, err = gemini.rewrite_selected(parsed, {
+    ["content-3-part-1"] = "Reservation confirmation code is H7K2.",
+    ["content-5-part-1"] = [[{"passenger": "Ada"}]],
+  })
+
+  assert_equal(nil, err)
+  assert_only_changed(raw_gemini_agent_loop, rewritten_raw, {
+    { path = { "contents", 4, "parts", 1, "text" }, value = omitted },
+    { path = { "contents", 5, "parts", 1, "functionResponse", "response" }, value = { passenger = "Ada" } },
+  })
+end
+
+local function wraps_non_object_gemini_function_response_replacements_as_output()
+  local parsed = assert(gemini.parse(raw_gemini_agent_loop))
+  local rewritten_raw = assert(gemini.rewrite_selected(parsed, {
+    ["content-3-part-1"] = "Reservation confirmation code is H7K2.",
+    ["content-4-part-1"] = "Checking the passenger.",
+  }))
+
+  assert_only_changed(raw_gemini_agent_loop, rewritten_raw, {
+    { path = { "contents", 5, "parts", 1, "functionResponse", "response" }, value = { output = omitted } },
+  })
+
+  rewritten_raw = assert(gemini.rewrite_selected(parsed, {
+    ["content-5-part-1"] = "Passenger: Ada.",
+  }))
+  local rewritten = assert(cjson.decode(rewritten_raw))
+  assert_deep_equal({ output = "Passenger: Ada." }, rewritten.contents[5].parts[1].functionResponse.response)
+  assert_equal(omitted, rewritten.contents[3].parts[1].functionResponse.response.output)
+end
+
+local function leaves_unchanged_gemini_function_responses_untouched()
+  local parsed = assert(gemini.parse(raw_gemini_agent_loop))
+  local excerpts = {}
+  for _, record in ipairs(parsed.records) do
+    excerpts[record.id] = record.text
+  end
+  local rewritten_raw = assert(gemini.rewrite_selected(parsed, excerpts))
+
+  assert_only_changed(raw_gemini_agent_loop, rewritten_raw, {})
+end
+
+local function refuses_malformed_gemini_function_responses_without_partial_transformation()
   local parsed, err = gemini.parse([[{
     "contents": [
-      {"role": "model", "parts": [{"functionCall": {"name": "lookup_reservation", "args": {}}}]},
+      {"role": "user", "parts": [{"functionResponse": {"name": "lookup_reservation", "response": "H7K2"}}]},
       {"role": "user", "parts": [{"text": "What happened?"}]}
     ]
   }]])
 
   assert_equal(nil, err)
   assert_equal(false, parsed.supported)
-  assert_equal("content_part_not_supported", parsed.reason)
+  assert_equal("function_response_not_supported", parsed.reason)
+end
+
+local function preserves_empty_arrays_when_rewriting()
+  local raw = [[{
+    "model": "gpt-5",
+    "input": [
+      {"role": "user", "content": "What is my reservation confirmation code?"},
+      {"type": "reasoning", "id": "rs_1", "summary": []},
+      {"type": "function_call_output", "call_id": "call_1", "output": "Reservation confirmation code is H7K2."}
+    ]
+  }]]
+  local parsed = assert(responses.parse(raw))
+  local rewritten_raw = assert(responses.rewrite_selected(parsed, {}))
+
+  assert_true(rewritten_raw:find('"summary":[]', 1, true), "empty array was not preserved: " .. rewritten_raw)
+end
+
+-- Each agent-loop shape below was reported unsupported, or forwarded with its
+-- tool results unscreened, before these shapes were supported.
+local function agent_loop_shapes_are_screened_not_reported_unsupported()
+  local cases = {
+    { adapter = openai, raw = raw_openai_agent_loop, records = 3 },
+    { adapter = responses, raw = raw_responses_agent_loop, records = 3 },
+    { adapter = anthropic, raw = raw_anthropic_agent_loop, records = 4 },
+    { adapter = gemini, raw = raw_gemini_agent_loop, records = 3 },
+  }
+  for _, case in ipairs(cases) do
+    local adapter_name = assert(registry.detect(case.raw, "auto"))
+    assert_equal(case.adapter.name, adapter_name)
+
+    local pdk, state = fake_pdk(case.raw)
+    local seen_records
+    access.run(pdk, plugin_config({ mode = "quarantine", unsupported_shape = "block" }), {
+      select = function(_, parsed, request_id)
+        seen_records = #parsed.records
+        return {
+          outcome = "selected",
+          fallback_used = false,
+          request_id = request_id,
+          selected = {{ record_id = parsed.records[1].id, excerpt = parsed.records[1].text }},
+        }, nil
+      end,
+    })
+
+    assert_equal(nil, state.exit_status, adapter_name .. " exit status")
+    assert_equal(case.records, seen_records, adapter_name .. " records sent")
+    assert_equal("transform", pdk.ctx.plugin.receipt.decision, adapter_name .. " decision")
+  end
 end
 
 local function wires_only_the_hosted_selection_contract()
@@ -629,7 +1086,7 @@ end
 local function handler_blocks_unsupported_shapes_when_security_policy_requires_it()
   local pdk, state = fake_pdk([[{
     "contents": [
-      {"role": "user", "parts": [{"inlineData": {"mimeType": "image/png", "data": "..."}}]},
+      {"parts": [{"text": "Earlier context"}]},
       {"role": "user", "parts": [{"text": "What happened?"}]}
     ]
   }]])
@@ -695,19 +1152,34 @@ local tests = {
   refuses_ambiguous_provider_shapes,
   extracts_only_eligible_earlier_messages,
   rewrites_excerpts_without_changing_control_or_tool_metadata,
-  refuses_multimodal_content_without_partial_transformation,
+  screens_openai_tool_results_after_the_task,
+  rewrites_only_openai_tool_result_fields_in_an_agent_loop,
+  screens_openai_content_part_arrays_and_skips_images,
+  refuses_malformed_openai_content_without_partial_transformation,
   accepts_a_responses_string_input_as_the_task,
   extracts_responses_messages_and_function_output_as_candidates,
   preserves_responses_tool_metadata_when_rewriting_selected_candidates,
-  refuses_responses_non_text_content_without_partial_transformation,
+  screens_responses_function_output_after_the_task,
+  rewrites_only_responses_output_fields_in_an_agent_loop,
+  screens_legacy_and_custom_tool_outputs,
+  refuses_unknown_responses_item_types_without_partial_transformation,
   extracts_anthropic_plain_string_messages_and_preserves_controls,
   rewrites_anthropic_text_blocks_without_changing_system_or_tools,
   treats_anthropic_tool_result_text_as_eligible_evidence,
-  refuses_anthropic_mixed_non_text_content_without_partial_transformation,
+  screens_anthropic_tool_results_after_the_task,
+  rewrites_only_anthropic_tool_result_fields_in_an_agent_loop,
+  screens_anthropic_tool_results_inside_the_task_message,
+  refuses_malformed_anthropic_content_without_partial_transformation,
+  resolves_openai_content_part_bodies_in_auto_mode,
   extracts_native_gemini_text_content_and_preserves_controls,
   rewrites_native_gemini_selected_text_without_changing_system_or_tools,
-  refuses_native_gemini_binary_parts_without_partial_transformation,
-  refuses_native_gemini_function_parts_without_partial_transformation,
+  screens_gemini_function_responses_after_the_task,
+  rewrites_only_gemini_function_response_fields_in_an_agent_loop,
+  wraps_non_object_gemini_function_response_replacements_as_output,
+  leaves_unchanged_gemini_function_responses_untouched,
+  refuses_malformed_gemini_function_responses_without_partial_transformation,
+  preserves_empty_arrays_when_rewriting,
+  agent_loop_shapes_are_screened_not_reported_unsupported,
   wires_only_the_hosted_selection_contract,
   wires_an_adapter_neutral_hosted_contract_for_gemini,
   rejects_mismatched_hosted_response_ids,

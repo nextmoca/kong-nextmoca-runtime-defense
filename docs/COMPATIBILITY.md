@@ -7,22 +7,55 @@
 | Gateway runtime | Kong Gateway 3.8 | Tested in the official container image. |
 | Configuration mode | DB-less declarative configuration | The supplied Helm values use `database: off`. |
 | CPU architectures | Linux `amd64` and `arm64` | The release workflow publishes a multi-architecture OCI manifest. |
-| OpenAI | Chat Completions and Responses text-only requests | `request_adapter: auto` resolves unambiguous bodies. |
-| Anthropic | Messages text-only requests | Use `request_adapter: anthropic_messages` for ambiguous simple message arrays. |
-| Gemini | Native GenerateContent text-only requests | Native provider shape, not an OpenAI compatibility shim. |
+| OpenAI | Chat Completions and Responses requests, including tool-call loops | `request_adapter: auto` resolves unambiguous bodies. |
+| Anthropic | Messages requests, including `tool_use` and `tool_result` loops | Use `request_adapter: anthropic_messages` for ambiguous simple message arrays. |
+| Gemini | Native GenerateContent requests, including function calling | Native provider shape, not an OpenAI compatibility shim. |
 | Delivery modes | `shadow`, `active`, `quarantine`, `enforce` | Start with `shadow`; validate security modes with the live smoke test. |
 
 ## Request Boundary
 
-The plugin transforms text-only candidate context that is already present in a
-provider-bound request. It does not independently fetch RAG documents, inspect
-tool execution, govern provider responses, or reach into an agent's memory
-store. The application must route the next LLM request through Kong after it
-has assembled tool output, retrieval results, memory, or conversation history.
+The plugin screens text that is already present in a provider-bound request.
+It does not independently fetch RAG documents, inspect tool execution, govern
+provider responses, or reach into an agent's memory store. The application
+must route the next LLM request through Kong after it has assembled tool
+output, retrieval results, memory, or conversation history.
 
-Requests with files, images, binary content, multimodal parts, or unsupported
-control blocks are never partially transformed. They are passed through or
-blocked by the configured `unsupported_shape` policy.
+## Screened Request Content
+
+The task is the text of the latest user turn that contains user-authored text.
+Every other text the model reads in the conversation, other than system and
+developer instructions, is sent to Next Moca as a candidate record. This
+includes tool results that follow the latest user turn.
+
+| Adapter | Sent as candidate records | Delivered unchanged and not screened |
+|---|---|---|
+| `openai_chat` | `user`, `assistant`, `tool`, and legacy `function` message content, as a string or as each `text` part of a content array | `system` and `developer` messages, `tool_calls`, `function_call`, null or absent content, and non-text parts such as `image_url`, `input_audio`, and `file` |
+| `openai_responses` | `user` and `assistant` message content, as a string or as each `input_text` or `output_text` part; `function_call_output` and `custom_tool_call_output` output, as a string or as each `input_text` part | `instructions`, `system` and `developer` messages, `function_call`, `custom_tool_call`, `reasoning`, and non-text parts such as `input_image` and `input_file` |
+| `anthropic_messages` | String message content, `text` blocks, and `tool_result` content, as a string or as each `text` block | Top-level `system`, `tool_use`, `thinking`, `redacted_thinking`, `image`, `document`, server tool blocks, and non-text blocks inside `tool_result` |
+| `gemini_generate_content` | `text` parts and `functionResponse.response` | `systemInstruction`, thought parts, `functionCall`, `inlineData`, `fileData`, executable code, and code execution results |
+
+A Gemini `functionResponse` record is the `response.output` string when the
+response has one, and otherwise the JSON encoding of the whole `response`
+object. A replacement for a whole `response` object is written back as that
+object when it is JSON, and otherwise as `{"output": "<replacement>"}`.
+
+The plugin writes each delivered excerpt into the field the record came from
+and leaves the rest of the body unchanged. A candidate record that the hosted
+service does not select is replaced with an omission marker. Keep text that
+must always reach the model in system or developer instructions, not in
+conversation turns or tool results.
+
+These requests are reported as unsupported and are passed through or blocked
+according to `unsupported_shape`, never partially transformed:
+
+- a request with no user turn that contains text;
+- a message or part that is not a JSON object, or a message without a role;
+- message, part, or tool output content that is neither a string, null, nor
+  an array;
+- an Anthropic message with a role other than `user` or `assistant`, or a
+  Gemini content entry without a `user`, `model`, or `function` role;
+- a Gemini `functionResponse` whose `response` is not an object;
+- an OpenAI Responses input item type not listed above.
 
 ## Not Yet A Compatibility Claim
 

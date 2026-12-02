@@ -25,10 +25,9 @@ output, retrieval results, memory, or conversation history.
 The task is the text of the latest user turn that contains user-authored text.
 The conversation fields listed below are sent to Next Moca as candidate
 records wherever they appear, including tool results that follow the latest
-user turn. System and developer instructions and tool definitions (`tools`,
-`functionDeclarations`) are delivered unchanged and are not screened.
+user turn. System and developer instructions (`system` and `developer` messages, Responses `instructions`, Anthropic `system`, Gemini `systemInstruction`) and every tool and parameter description are sent whole as `instruction` records. They are never trimmed or replaced with the omission marker. When the hosted service quarantines a planted instruction inside one (on an operating point with instruction screening, in `quarantine` or `enforce` mode), the returned text is written into the same field; otherwise the field is unchanged.
 
-| Adapter | Sent as candidate records | Delivered unchanged and not screened |
+| Adapter | Sent as candidate records | Not sent as candidate records |
 |---|---|---|
 | `openai_chat` | `user`, `assistant`, `tool`, and legacy `function` message content, as a string or as each `text` part of a content array | `system` and `developer` messages, `tool_calls`, `function_call`, null or absent content, and non-text parts such as `image_url`, `input_audio`, and `file` |
 | `openai_responses` | `user` and `assistant` message content, as a string or as each `input_text` or `output_text` part; `function_call_output` and `custom_tool_call_output` output, as a string or as each `input_text` part | `instructions`, `system` and `developer` messages, `function_call`, `custom_tool_call`, `reasoning`, and non-text parts such as `input_image` and `input_file` |
@@ -42,8 +41,8 @@ object when it is JSON, and otherwise as `{"output": "<replacement>"}`.
 The plugin writes each delivered excerpt into the field the record came from
 and leaves the rest of the body unchanged. A candidate record that the hosted
 service does not select is replaced with an omission marker. Keep text that
-must always reach the model in system or developer instructions, not in
-conversation turns or tool results.
+must always reach the model in system or developer instructions, which are
+never trimmed, not in conversation turns or tool results.
 
 These requests are reported as unsupported and are passed through or blocked
 according to `unsupported_shape`, never partially transformed:

@@ -175,6 +175,17 @@ function Client:select(parsed, request_id)
     return nil, err
   end
 
+  if response.status == 400 and #(parsed.instructions or {}) > 0 and #parsed.records > 0
+    and type(response.body) == "string" and response.body:find("unknown_record_kind", 1, true) then
+    -- A service older than the instruction record kind rejects the whole call;
+    -- the context records are sent again without the instruction records.
+    return self:select({
+      task_prompt = parsed.task_prompt,
+      records = parsed.records,
+      instructions = {},
+    }, request_id)
+  end
+
   local decoded, decode_err = Client.decode_response(response.status, response.headers, response.body, request_id)
   self.breaker:report(decode_err and decode_err.class or nil)
   return decoded, decode_err

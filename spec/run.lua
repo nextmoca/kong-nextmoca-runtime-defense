@@ -1332,6 +1332,49 @@ local function applies_quarantined_instructions_only_in_screening_modes()
   assert_equal("pass", untouched.kind, "missing entries leave the request unchanged")
 end
 
+local function resends_without_instruction_records_on_an_older_service()
+  local bodies = {}
+  package.loaded["resty.http"] = {
+    new = function()
+      return {
+        set_timeout = function() end,
+        request_uri = function(_, _, options)
+          local sent = cjson.decode(options.body)
+          bodies[#bodies + 1] = sent
+          for _, record in ipairs(sent.records) do
+            if record.kind == "instruction" then
+              return { status = 400, headers = {}, body = '{"error":"bad_request","reason":"unknown_record_kind"}' }
+            end
+          end
+          return {
+            status = 200,
+            headers = {},
+            body = cjson.encode({
+              request_id = sent.request_id, outcome = "stood_down", fallback_used = false, rendered_context = "",
+              tokens_before = 0, tokens_after = 0, tokens_saved = 0, engine_latency_ms = 1, selected = {},
+            }),
+          }
+        end,
+      }
+    end,
+  }
+  local select_client = client.new({
+    endpoint = "https://api.example", api_key = "k", operating_point = "np", mode = "quarantine",
+    timeout_ms = 100, breaker_failures = 5, breaker_cooldown_ms = 1000,
+  })
+  local parsed = {
+    task_prompt = "p",
+    records = { { id = "message-3", kind = "tool_result", source = "s", source_kind = "tool", text = "tool" } },
+    instructions = { { id = "instruction-0", kind = "instruction", source = "s", source_kind = "system", text = "sys" } },
+  }
+  local response, err = select_client:select(parsed, "r")
+  package.loaded["resty.http"] = nil
+  assert_true(response ~= nil, "retry succeeded: " .. tostring(err and err.message))
+  assert_equal(2, #bodies, "two calls")
+  assert_equal(1, #bodies[2].records, "context records only on the retry")
+  assert_equal("tool_result", bodies[2].records[1].kind)
+end
+
 local tests = {
   defaults_to_shadow_delivery,
   defaults_to_the_current_security_operating_point,
@@ -1388,6 +1431,7 @@ local tests = {
   handler_reuses_the_client_so_the_circuit_breaker_has_state,
   sends_instruction_records_matching_the_shared_fixtures,
   applies_quarantined_instructions_only_in_screening_modes,
+  resends_without_instruction_records_on_an_older_service,
 }
 
 for _, test in ipairs(tests) do

@@ -37,8 +37,9 @@ local function part_source(content_index, part_index)
 end
 
 -- The model reads a functionResponse as its `response` object. When that
--- object carries a string `output`, the record is just that string;
--- otherwise the record is the JSON encoding of the whole object.
+-- object's only field is a string `output`, the record is just that string;
+-- otherwise the record is the JSON encoding of the whole object, so sibling
+-- fields such as `error` are screened too.
 local function function_response_record(content_index, part_index, function_response)
   local response = function_response.response
   if type(response) ~= "table" or Common.is_null(response) or Common.is_array(response) then
@@ -50,7 +51,8 @@ local function function_response_record(content_index, part_index, function_resp
     kind = "tool_result",
     source_kind = "tool",
   }
-  if type(response.output) == "string" then
+  local only_output = type(response.output) == "string" and next(response, next(response)) == nil
+  if only_output then
     record.source = part_source(content_index, part_index) .. ".functionResponse.response.output"
     record.text = response.output
     record.path = { "contents", content_index, "parts", part_index, "functionResponse", "response", "output" }

@@ -35,9 +35,8 @@ user turn. System and developer instructions and tool definitions (`tools`,
 | `anthropic_messages` | String message content, `text` blocks, and `tool_result` content, as a string or as each `text` block | Top-level `system`, `tool_use`, `thinking`, `redacted_thinking`, `image`, `document`, server tool use and server tool result blocks (such as web search and code execution results), and non-text blocks inside `tool_result` |
 | `gemini_generate_content` | `text` parts, `functionResponse.response`, and `codeExecutionResult.output` | `systemInstruction`, thought parts, `functionCall`, `executableCode`, `inlineData`, and `fileData` |
 
-A Gemini `functionResponse` record is the `response.output` string when the
-response has one, and otherwise the JSON encoding of the whole `response`
-object. A replacement for a whole `response` object is written back as that
+A Gemini `functionResponse` record is the response's `output` string when
+that is its only field, and otherwise the whole `response` object as JSON. A replacement for a whole `response` object is written back as that
 object when it is JSON, and otherwise as `{"output": "<replacement>"}`.
 
 The plugin writes each delivered excerpt into the field the record came from

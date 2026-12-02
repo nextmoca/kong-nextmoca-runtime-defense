@@ -165,6 +165,13 @@ function Adapter.parse(raw)
     return unsupported("task_not_found")
   end
 
+  local instructions = {}
+  for _, key in ipairs({ "systemInstruction", "system_instruction" }) do
+    if body[key] ~= nil then
+      Common.add_system_text(instructions, "system", "gemini", { key }, body[key])
+    end
+  end
+  Common.add_tool_descriptions(instructions, body, "gemini")
   -- Every text other than the task becomes a candidate record, including
   -- function responses that follow the task.
   local records = {}
@@ -183,6 +190,7 @@ function Adapter.parse(raw)
     task_prompt = task_prompt,
     task_index = task_index,
     records = records,
+    instructions = instructions,
   }, nil
 end
 

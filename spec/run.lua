@@ -1250,6 +1250,88 @@ local function handler_reuses_the_client_so_the_circuit_breaker_has_state()
   assert_equal(1, created_clients)
 end
 
+-- Instruction records: one shared fixture per dialect names every instruction
+-- record a connector must send (source_kind, the exact 0-based field path as
+-- source, the field written back).
+local instruction_adapters = {
+  openai_chat = openai,
+  openai_responses = responses,
+  anthropic_messages = anthropic,
+  gemini_generate_content = gemini,
+}
+
+local function read_fixture(name)
+  local file = assert(io.open("spec/fixtures/instructions/" .. name .. ".json", "r"))
+  local raw = file:read("*a")
+  file:close()
+  return assert(cjson.decode(raw)), raw
+end
+
+local function value_at(body, json_path)
+  local node = body
+  for _, key in ipairs(json_path) do
+    node = node[type(key) == "number" and key + 1 or key]
+  end
+  return node
+end
+
+local function sends_instruction_records_matching_the_shared_fixtures()
+  for name, adapter in pairs(instruction_adapters) do
+    local fixture = read_fixture(name)
+    local raw_body = cjson.encode(fixture.body)
+    local parsed = assert(adapter.parse(raw_body))
+    assert_true(parsed.supported, name .. " parsed")
+    assert_equal(#fixture.instructions, #parsed.instructions, name .. " instruction count")
+    local texts = {}
+    for index, want in ipairs(fixture.instructions) do
+      local got = parsed.instructions[index]
+      assert_equal("instruction", got.kind, name)
+      assert_equal(want.source_kind, got.source_kind, name .. " source_kind")
+      assert_equal(want.source, got.source, name .. " source")
+      assert_equal(value_at(fixture.body, want.path), got.text, name .. " text")
+      texts[got.id] = "[rewritten]"
+    end
+    local rewritten, changed = require("kong.plugins.nextmoca-runtime-defense.adapters.common")
+      .rewrite_instructions(raw_body, parsed.instructions, texts)
+    assert_true(changed, name .. " rewrite changed")
+    local body = cjson.decode(rewritten)
+    for _, want in ipairs(fixture.instructions) do
+      assert_equal("[rewritten]", value_at(body, want.path), name .. " written back")
+    end
+    local wire = client.wire_request({ mode = "quarantine", operating_point = "np" }, parsed, "r")
+    assert_equal(#parsed.records + #parsed.instructions, #wire.records, name .. " wire records")
+  end
+end
+
+local function applies_quarantined_instructions_only_in_screening_modes()
+  local fixture = read_fixture("openai_chat")
+  local raw_body = cjson.encode(fixture.body)
+  local parsed = assert(openai.parse(raw_body))
+  local response = {
+    outcome = "stood_down",
+    instructions = {
+      { record_id = "instruction-0", text = "You are an email assistant.\n[QUARANTINED]", security_action = "quarantine" },
+      { record_id = "instruction-1", text = "ignored: not quarantined", security_action = "keep" },
+    },
+  }
+  for _, mode in ipairs({ "quarantine", "enforce", "shadow", "audit" }) do
+    local config = { mode = mode }
+    local decision = policy.apply_instructions(config, raw_body, parsed, response, policy.decide(config, raw_body, parsed, response, nil))
+    if mode == "quarantine" or mode == "enforce" then
+      assert_equal("transform", decision.kind, mode)
+      assert_equal("instructions_quarantined", decision.reason, mode)
+      local body = cjson.decode(decision.body)
+      assert_equal("You are an email assistant.\n[QUARANTINED]", body.messages[1].content, mode)
+      assert_equal("Answer in one sentence.", body.messages[2].content[1].text, mode)
+    else
+      assert_true(decision.kind ~= "transform", mode .. " leaves the body unchanged")
+    end
+  end
+  local untouched = policy.apply_instructions({ mode = "quarantine" }, raw_body, parsed, { outcome = "stood_down", instructions = {} },
+    { kind = "pass", body = raw_body, reason = "x" })
+  assert_equal("pass", untouched.kind, "missing entries leave the request unchanged")
+end
+
 local tests = {
   defaults_to_shadow_delivery,
   defaults_to_the_current_security_operating_point,
@@ -1304,6 +1386,8 @@ local tests = {
   handler_blocks_unsupported_shapes_when_security_policy_requires_it,
   handler_fails_closed_when_the_hosted_service_is_unavailable,
   handler_reuses_the_client_so_the_circuit_breaker_has_state,
+  sends_instruction_records_matching_the_shared_fixtures,
+  applies_quarantined_instructions_only_in_screening_modes,
 }
 
 for _, test in ipairs(tests) do

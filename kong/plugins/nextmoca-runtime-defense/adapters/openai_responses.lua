@@ -134,6 +134,11 @@ function Adapter.parse(raw)
   if Common.is_null(body.input) then
     return unsupported("input_not_supported")
   end
+  local instructions = {}
+  if type(body.instructions) == "string" then
+    Common.add_instruction(instructions, "system", "openai_responses", { "instructions" }, body.instructions)
+  end
+  Common.add_tool_descriptions(instructions, body, "openai_responses")
   if type(body.input) == "string" then
     if not Common.has_text(body.input) then
       return unsupported("task_not_found")
@@ -145,6 +150,7 @@ function Adapter.parse(raw)
       task_prompt = body.input,
       task_index = nil,
       records = {},
+      instructions = instructions,
     }, nil
   end
   if type(body.input) ~= "table" then
@@ -183,10 +189,15 @@ function Adapter.parse(raw)
 
   -- Every user, assistant and tool output text other than the task becomes a
   -- candidate record, including function_call_output items after the task.
-  -- System and developer messages are delivered unchanged.
+  -- System and developer messages are sent as instruction records.
   local records = {}
   for index, item in ipairs(body.input) do
     local item_type = item_types[index]
+    if item_type == "message" and (item.role == "system" or item.role == "developer") then
+      for _, entry in ipairs(item_entries[index]) do
+        Common.add_instruction(instructions, item.role, "openai_responses", entry.path, entry.text)
+      end
+    end
     local eligible = item_type == "tool_output"
       or (item_type == "message" and index ~= task_index and (item.role == "user" or item.role == "assistant"))
     if eligible then
@@ -203,6 +214,7 @@ function Adapter.parse(raw)
     task_prompt = task_prompt,
     task_index = task_index,
     records = records,
+    instructions = instructions,
   }, nil
 end
 

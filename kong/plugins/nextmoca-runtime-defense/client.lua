@@ -58,6 +58,15 @@ function Client.wire_request(config, parsed, request_id)
       text = record.text,
     }
   end
+  for _, instruction in ipairs(parsed.instructions or {}) do
+    records[#records + 1] = {
+      id = instruction.id,
+      kind = instruction.kind,
+      source = instruction.source,
+      source_kind = instruction.source_kind,
+      text = instruction.text,
+    }
+  end
 
   return {
     request_id = request_id,
@@ -121,6 +130,7 @@ function Client.decode_response(status, headers, raw, expected_request_id)
     tokens_saved = body.tokens_saved,
     engine_latency_ms = body.engine_latency_ms,
     selected = body.selected or {},
+    instructions = type(body.instructions) == "table" and body.instructions or {},
   }, nil
 end
 

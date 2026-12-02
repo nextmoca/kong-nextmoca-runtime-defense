@@ -161,6 +161,11 @@ function Adapter.parse(raw)
   -- Every text other than the task becomes a candidate record, including
   -- tool results that follow the task and tool results inside the task
   -- message.
+  local instructions = {}
+  if body.system ~= nil then
+    Common.add_system_text(instructions, "system", "anthropic_messages", { "system" }, body.system)
+  end
+  Common.add_tool_descriptions(instructions, body, "anthropic_messages")
   local records = {}
   for message_index = 1, #message_info do
     for _, record in ipairs(message_info[message_index]) do
@@ -177,6 +182,7 @@ function Adapter.parse(raw)
     task_prompt = task_prompt,
     task_index = task_index,
     records = records,
+    instructions = instructions,
   }, nil
 end
 

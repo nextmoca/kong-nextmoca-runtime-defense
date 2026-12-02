@@ -143,6 +143,121 @@ function Common.rewrite_records(parsed, excerpts, marker, write)
   return Common.encode(rewritten)
 end
 
+-- The 0-based JSON field path of a Lua path, as a source suffix:
+-- {"tools", 1, "description"} -> ".tools[0].description".
+local function path_source(path)
+  local parts = {}
+  for _, key in ipairs(path) do
+    if type(key) == "number" then
+      parts[#parts + 1] = "[" .. (key - 1) .. "]"
+    else
+      parts[#parts + 1] = "." .. key
+    end
+  end
+  return table.concat(parts)
+end
+
+local function extend(path, ...)
+  local out = {}
+  for _, key in ipairs(path) do
+    out[#out + 1] = key
+  end
+  for _, key in ipairs({ ... }) do
+    out[#out + 1] = key
+  end
+  return out
+end
+
+-- Registers one instruction field (system or developer text, a tool
+-- description). It is sent whole as kind "instruction" and written back only
+-- from the service's instructions[] block, never trimmed.
+function Common.add_instruction(instructions, source_kind, prefix, path, text)
+  if not Common.has_text(text) then
+    return
+  end
+  instructions[#instructions + 1] = {
+    id = "instruction-" .. #instructions,
+    kind = "instruction",
+    source_kind = source_kind,
+    source = prefix .. path_source(path),
+    path = path,
+    text = text,
+  }
+end
+
+-- A system field that is a string, an array of text parts, or a Gemini
+-- {"parts": [...]} object.
+function Common.add_system_text(instructions, source_kind, prefix, path, value)
+  if type(value) == "string" then
+    Common.add_instruction(instructions, source_kind, prefix, path, value)
+  elseif Common.is_array(value) then
+    for index, part in ipairs(value) do
+      if type(part) == "table" and type(part.text) == "string" then
+        Common.add_instruction(instructions, source_kind, prefix, extend(path, index, "text"), part.text)
+      end
+    end
+  elseif type(value) == "table" and not Common.is_null(value) and value.parts ~= nil then
+    Common.add_system_text(instructions, source_kind, prefix, extend(path, "parts"), value.parts)
+  end
+end
+
+-- Every string "description" under body.tools: tool, function and parameter
+-- descriptions, in key order.
+function Common.add_tool_descriptions(instructions, body, prefix)
+  local function walk(path, node)
+    if type(node) ~= "table" or Common.is_null(node) then
+      return
+    end
+    if Common.is_array(node) then
+      for index, child in ipairs(node) do
+        walk(extend(path, index), child)
+      end
+      return
+    end
+    local keys = {}
+    for key in pairs(node) do
+      if type(key) == "string" then
+        keys[#keys + 1] = key
+      end
+    end
+    table.sort(keys)
+    for _, key in ipairs(keys) do
+      if key == "description" and type(node[key]) == "string" then
+        Common.add_instruction(instructions, "tool", prefix, extend(path, key), node[key])
+      else
+        walk(extend(path, key), node[key])
+      end
+    end
+  end
+  walk({ "tools" }, body.tools)
+end
+
+-- Writes each quarantined instruction text over raw (the body the request
+-- would otherwise carry). A missing entry leaves its field unchanged. Returns
+-- the encoded body and whether anything changed.
+function Common.rewrite_instructions(raw, instructions, texts)
+  local body = Common.decode_object(raw)
+  if not body then
+    return raw, false
+  end
+  local changed = false
+  for _, instruction in ipairs(instructions or {}) do
+    local text = texts[instruction.id]
+    if type(text) == "string" and text ~= instruction.text then
+      Common.set_path(body, instruction.path, text)
+      changed = true
+    end
+  end
+  if not changed then
+    return raw, false
+  end
+  local encoded = Common.encode(body)
+  if not encoded then
+    return raw, false
+  end
+  return encoded, true
+end
+
 function Common.encode(body)
   local encoded, encode_err = cjson.encode(body)
   if not encoded then

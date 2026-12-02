@@ -1,3 +1,5 @@
+local Common = require("kong.plugins.nextmoca-runtime-defense.adapters.common")
+
 local Policy = {}
 
 local function pass(body, reason)
@@ -68,6 +70,29 @@ local function sanitized_fallback(mode, original, parsed, response)
     return block(rewrite_err, "verdict")
   end
   return { kind = "transform", body = rewritten, reason = "sanitized_fallback" }
+end
+
+-- Writes quarantined instruction text (system and developer prompts, tool
+-- descriptions) over the decided body, in a screening mode and never on a
+-- blocked request. A missing entry leaves its field unchanged.
+function Policy.apply_instructions(config, original, parsed, response, decision)
+  if decision.kind == "block" or not screens(config.mode) or type(response) ~= "table"
+    or type(response.instructions) ~= "table" or type(parsed) ~= "table" then
+    return decision
+  end
+  local texts = {}
+  for _, entry in ipairs(response.instructions) do
+    if type(entry) == "table" and entry.security_action == "quarantine" and type(entry.record_id) == "string" then
+      texts[entry.record_id] = entry.text
+    end
+  end
+  local base = decision.kind == "transform" and decision.body or original
+  local rewritten, changed = Common.rewrite_instructions(base, parsed.instructions, texts)
+  if not changed then
+    return decision
+  end
+  local reason = decision.kind == "transform" and decision.reason or "instructions_quarantined"
+  return { kind = "transform", body = rewritten, reason = reason }
 end
 
 function Policy.decide(config, original, parsed, response, selection_err)

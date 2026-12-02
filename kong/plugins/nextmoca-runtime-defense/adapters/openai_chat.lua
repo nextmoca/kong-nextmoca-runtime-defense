@@ -5,8 +5,7 @@ local Adapter = {
   OMITTED_CONTEXT_MARKER = "[Next Moca omitted nonessential context for this request.]",
 }
 
--- System and developer messages are never records: they are delivered
--- unchanged.
+-- System and developer messages are sent as instruction records instead.
 local source_kinds = {
   user = "user",
   assistant = "unknown",
@@ -115,8 +114,14 @@ function Adapter.parse(raw)
   -- Every user, assistant and tool text other than the task becomes a
   -- candidate record, including tool results that follow the task.
   local records = {}
+  local instructions = {}
   for index, message in ipairs(body.messages) do
     local role = message.role
+    if instruction_roles[role] then
+      for _, entry in ipairs(message_entries[index]) do
+        Common.add_instruction(instructions, role, "openai_chat", entry.path, entry.text)
+      end
+    end
     if index ~= task_index and record_kinds[role] then
       for _, entry in ipairs(message_entries[index]) do
         records[#records + 1] = {
@@ -131,6 +136,7 @@ function Adapter.parse(raw)
     end
   end
 
+  Common.add_tool_descriptions(instructions, body, "openai_chat")
   return {
     supported = true,
     adapter = Adapter,
@@ -138,6 +144,7 @@ function Adapter.parse(raw)
     task_prompt = task_prompt,
     task_index = task_index,
     records = records,
+    instructions = instructions,
   }, nil
 end
 

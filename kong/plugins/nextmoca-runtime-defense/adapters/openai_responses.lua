@@ -24,6 +24,15 @@ local text_part_types = {
   output_text = true,
 }
 
+-- user and assistant text are records; system and developer messages are
+-- delivered unchanged. Any other role is reported unsupported.
+local message_roles = {
+  user = true,
+  assistant = true,
+  system = true,
+  developer = true,
+}
+
 local function unsupported(reason)
   return { supported = false, reason = reason, adapter = Adapter }, nil
 end
@@ -85,6 +94,9 @@ local function inspect_item(index, item)
   end
   if type(item.role) ~= "string" then
     return "unsupported", nil, "message_role_not_string"
+  end
+  if not message_roles[item.role] then
+    return "unsupported", nil, "unsupported_message_role"
   end
   local entries, entries_err = text_entries(index, "content", item.content, "message_content_not_supported")
   if not entries then

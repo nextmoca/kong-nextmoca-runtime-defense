@@ -15,7 +15,7 @@ The repository contains no Next Moca selection, scanning, quarantine, or policy 
 
 `auto` refuses ambiguous bodies. For plain `user`/`assistant` message arrays that could be OpenAI or Anthropic, choose an explicit adapter.
 
-The latest user turn that contains text is the task. Earlier and later conversation text and tool or function results, including tool results that follow the latest user turn in an agent loop, are sent to Next Moca as candidate records. System and developer instructions, images, files, tool-call arguments, and reasoning or thinking content are delivered unchanged and are not screened. Malformed bodies are passed through or blocked according to `unsupported_shape`. [Compatibility](docs/COMPATIBILITY.md) lists the screened fields for each adapter.
+The latest user turn that contains text is the task. Earlier and later conversation text and tool or function results, including tool results that follow the latest user turn in an agent loop, are sent to Next Moca as candidate records. System and developer instructions, tool definitions, images, files, tool-call arguments, provider-hosted server tool results on Anthropic, and reasoning or thinking content are delivered unchanged and are not screened. Malformed bodies are passed through or blocked according to `unsupported_shape`. [Compatibility](docs/COMPATIBILITY.md) lists the screened fields for each adapter.
 
 ## Install
 

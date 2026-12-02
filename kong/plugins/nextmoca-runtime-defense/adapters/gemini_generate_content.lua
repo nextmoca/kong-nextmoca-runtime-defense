@@ -30,10 +30,7 @@ end
 -- otherwise the record is the JSON encoding of the whole object.
 local function function_response_record(content_index, part_index, function_response)
   local response = function_response.response
-  if Common.is_null(response) then
-    return nil, nil
-  end
-  if type(response) ~= "table" or Common.is_array(response) and next(response) ~= nil then
+  if type(response) ~= "table" or Common.is_null(response) or Common.is_array(response) then
     return nil, "function_response_not_supported"
   end
 
@@ -60,8 +57,9 @@ local function function_response_record(content_index, part_index, function_resp
   return record, nil
 end
 
--- Text parts and functionResponse parts become records. Thought parts,
--- functionCall, inlineData, fileData and other parts are left unchanged.
+-- Text parts, functionResponse parts and codeExecutionResult output become
+-- records. Thought parts, functionCall, executableCode, inlineData, fileData
+-- and other parts are left unchanged.
 local function records_for_content(content_index, content)
   if type(content) ~= "table" or Common.is_null(content) or not record_kinds[content.role] then
     return nil, nil, "invalid_content_shape"
@@ -74,6 +72,15 @@ local function records_for_content(content_index, content)
   local task_fragments = {}
   for part_index, part in ipairs(content.parts) do
     if type(part) ~= "table" or Common.is_null(part) then
+      return nil, nil, "invalid_content_part"
+    end
+    local data_fields = 0
+    for _, field in ipairs({ "text", "functionResponse", "codeExecutionResult" }) do
+      if not Common.is_null(part[field]) then
+        data_fields = data_fields + 1
+      end
+    end
+    if data_fields > 1 then
       return nil, nil, "invalid_content_part"
     end
     if type(part.text) == "string" and part.thought ~= true then
@@ -96,6 +103,21 @@ local function records_for_content(content_index, content)
         return nil, nil, record_err
       end
       records[#records + 1] = record
+    elseif not Common.is_null(part.codeExecutionResult) then
+      local result = part.codeExecutionResult
+      if type(result) ~= "table" then
+        return nil, nil, "code_execution_result_not_supported"
+      end
+      if type(result.output) == "string" then
+        records[#records + 1] = {
+          id = "content-" .. content_index .. "-part-" .. part_index,
+          kind = "tool_result",
+          source = part_source(content_index, part_index) .. ".codeExecutionResult.output",
+          source_kind = "tool",
+          text = result.output,
+          path = { "contents", content_index, "parts", part_index, "codeExecutionResult", "output" },
+        }
+      end
     end
   end
   return records, Common.join_text(task_fragments), nil

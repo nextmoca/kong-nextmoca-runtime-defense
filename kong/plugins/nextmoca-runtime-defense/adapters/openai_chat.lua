@@ -21,6 +21,11 @@ local record_kinds = {
   ["function"] = "tool_result",
 }
 
+local instruction_roles = {
+  system = true,
+  developer = true,
+}
+
 local function unsupported(reason)
   return { supported = false, reason = reason, adapter = Adapter }, nil
 end
@@ -80,6 +85,9 @@ function Adapter.parse(raw)
   for index, message in ipairs(body.messages) do
     if type(message) ~= "table" or Common.is_null(message) or type(message.role) ~= "string" then
       return unsupported("invalid_message_shape")
+    end
+    if not record_kinds[message.role] and not instruction_roles[message.role] then
+      return unsupported("unsupported_message_role")
     end
     local entries, entries_err = text_entries(index, message)
     if not entries then

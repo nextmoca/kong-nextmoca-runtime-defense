@@ -23,16 +23,17 @@ output, retrieval results, memory, or conversation history.
 ## Screened Request Content
 
 The task is the text of the latest user turn that contains user-authored text.
-Every other text the model reads in the conversation, other than system and
-developer instructions, is sent to Next Moca as a candidate record. This
-includes tool results that follow the latest user turn.
+The conversation fields listed below are sent to Next Moca as candidate
+records wherever they appear, including tool results that follow the latest
+user turn. System and developer instructions and tool definitions (`tools`,
+`functionDeclarations`) are delivered unchanged and are not screened.
 
 | Adapter | Sent as candidate records | Delivered unchanged and not screened |
 |---|---|---|
 | `openai_chat` | `user`, `assistant`, `tool`, and legacy `function` message content, as a string or as each `text` part of a content array | `system` and `developer` messages, `tool_calls`, `function_call`, null or absent content, and non-text parts such as `image_url`, `input_audio`, and `file` |
 | `openai_responses` | `user` and `assistant` message content, as a string or as each `input_text` or `output_text` part; `function_call_output` and `custom_tool_call_output` output, as a string or as each `input_text` part | `instructions`, `system` and `developer` messages, `function_call`, `custom_tool_call`, `reasoning`, and non-text parts such as `input_image` and `input_file` |
-| `anthropic_messages` | String message content, `text` blocks, and `tool_result` content, as a string or as each `text` block | Top-level `system`, `tool_use`, `thinking`, `redacted_thinking`, `image`, `document`, server tool blocks, and non-text blocks inside `tool_result` |
-| `gemini_generate_content` | `text` parts and `functionResponse.response` | `systemInstruction`, thought parts, `functionCall`, `inlineData`, `fileData`, executable code, and code execution results |
+| `anthropic_messages` | String message content, `text` blocks, and `tool_result` content, as a string or as each `text` block | Top-level `system`, `tool_use`, `thinking`, `redacted_thinking`, `image`, `document`, server tool use and server tool result blocks (such as web search and code execution results), and non-text blocks inside `tool_result` |
+| `gemini_generate_content` | `text` parts, `functionResponse.response`, and `codeExecutionResult.output` | `systemInstruction`, thought parts, `functionCall`, `executableCode`, `inlineData`, and `fileData` |
 
 A Gemini `functionResponse` record is the `response.output` string when the
 response has one, and otherwise the JSON encoding of the whole `response`
@@ -50,11 +51,16 @@ according to `unsupported_shape`, never partially transformed:
 
 - a request with no user turn that contains text;
 - a message or part that is not a JSON object, or a message without a role;
+- an OpenAI message role other than `system`, `developer`, `user`,
+  `assistant`, `tool`, or `function` (Chat Completions) or `system`,
+  `developer`, `user`, or `assistant` (Responses);
 - message, part, or tool output content that is neither a string, null, nor
   an array;
 - an Anthropic message with a role other than `user` or `assistant`, or a
   Gemini content entry without a `user`, `model`, or `function` role;
-- a Gemini `functionResponse` whose `response` is not an object;
+- a Gemini `functionResponse` whose `response` is missing or not an object,
+  or a Gemini part that combines `text`, `functionResponse`, or
+  `codeExecutionResult`;
 - an OpenAI Responses input item type not listed above.
 
 ## Not Yet A Compatibility Claim

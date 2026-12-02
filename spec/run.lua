@@ -537,6 +537,20 @@ local function screens_legacy_and_custom_tool_outputs()
   assert_equal("tool_result", custom.records[1].kind)
 end
 
+local function refuses_unknown_roles_and_object_content_without_partial_transformation()
+  local cases = {
+    { adapter = openai, raw = [[{"messages": [{"role": "critic", "content": "Earlier context"}, {"role": "user", "content": "What happened?"}]}]], reason = "unsupported_message_role" },
+    { adapter = responses, raw = [[{"input": [{"role": "critic", "content": "Earlier context"}, {"role": "user", "content": "What happened?"}]}]], reason = "unsupported_message_role" },
+    { adapter = openai, raw = [[{"messages": [{"role": "tool", "tool_call_id": "call_1", "content": {}}, {"role": "user", "content": "What happened?"}]}]], reason = "message_content_not_supported" },
+  }
+  for _, case in ipairs(cases) do
+    local parsed, err = case.adapter.parse(case.raw)
+    assert_equal(nil, err)
+    assert_equal(false, parsed.supported)
+    assert_equal(case.reason, parsed.reason)
+  end
+end
+
 local function refuses_unknown_responses_item_types_without_partial_transformation()
   local parsed, err = responses.parse([[{
     "input": [
@@ -718,6 +732,11 @@ local function resolves_openai_content_part_bodies_in_auto_mode()
   }]], "auto")
   assert_equal(nil, adapter_name)
   assert_equal("ambiguous_messages_shape", err)
+  assert_equal("openai_chat", (registry.detect([[{
+    "messages": [
+      {"role": "user", "content": [{"type": "text", "text": "What is on this ticket?"}, {"type": "image_url", "image_url": {"url": "https://example.com/ticket.png"}}]}
+    ]
+  }]], "auto")))
 end
 
 local function extracts_native_gemini_text_content_and_preserves_controls()
@@ -843,6 +862,47 @@ local function refuses_malformed_gemini_function_responses_without_partial_trans
   assert_equal(nil, err)
   assert_equal(false, parsed.supported)
   assert_equal("function_response_not_supported", parsed.reason)
+end
+
+local function screens_gemini_code_execution_output()
+  local raw = [[{
+    "contents": [
+      {"role": "user", "parts": [{"text": "Compute the fare total."}]},
+      {"role": "model", "parts": [
+        {"executableCode": {"language": "PYTHON", "code": "print(120 + 30)"}},
+        {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "150"}}
+      ]}
+    ]
+  }]]
+  local parsed = assert(gemini.parse(raw))
+
+  assert_true(parsed.supported)
+  assert_equal("content-2-part-2", record_ids(parsed))
+  assert_equal("tool_result", parsed.records[1].kind)
+  assert_equal("tool", parsed.records[1].source_kind)
+  local rewritten_raw = assert(gemini.rewrite_selected(parsed, {}))
+  assert_only_changed(raw, rewritten_raw, {
+    { path = { "contents", 2, "parts", 2, "codeExecutionResult", "output" }, value = omitted },
+  })
+end
+
+local function refuses_ambiguous_gemini_parts_without_partial_transformation()
+  local cases = {
+    [[{"contents": [{"role": "user", "parts": [{"functionResponse": {"name": "lookup_reservation"}}]}, {"role": "user", "parts": [{"text": "What happened?"}]}]}]],
+    [[{"contents": [{"role": "user", "parts": [{"functionResponse": {"name": "lookup_reservation", "response": []}}]}, {"role": "user", "parts": [{"text": "What happened?"}]}]}]],
+  }
+  for _, raw in ipairs(cases) do
+    local parsed = assert(gemini.parse(raw))
+    assert_equal(false, parsed.supported)
+    assert_equal("function_response_not_supported", parsed.reason)
+  end
+
+  local parsed = assert(gemini.parse([[{"contents": [
+    {"role": "user", "parts": [{"text": "Earlier context", "functionResponse": {"name": "lookup", "response": {"output": "H7K2"}}}]},
+    {"role": "user", "parts": [{"text": "What happened?"}]}
+  ]}]]))
+  assert_equal(false, parsed.supported)
+  assert_equal("invalid_content_part", parsed.reason)
 end
 
 local function preserves_empty_arrays_when_rewriting()
@@ -1162,6 +1222,7 @@ local tests = {
   screens_responses_function_output_after_the_task,
   rewrites_only_responses_output_fields_in_an_agent_loop,
   screens_legacy_and_custom_tool_outputs,
+  refuses_unknown_roles_and_object_content_without_partial_transformation,
   refuses_unknown_responses_item_types_without_partial_transformation,
   extracts_anthropic_plain_string_messages_and_preserves_controls,
   rewrites_anthropic_text_blocks_without_changing_system_or_tools,
@@ -1178,6 +1239,8 @@ local tests = {
   wraps_non_object_gemini_function_response_replacements_as_output,
   leaves_unchanged_gemini_function_responses_untouched,
   refuses_malformed_gemini_function_responses_without_partial_transformation,
+  screens_gemini_code_execution_output,
+  refuses_ambiguous_gemini_parts_without_partial_transformation,
   preserves_empty_arrays_when_rewriting,
   agent_loop_shapes_are_screened_not_reported_unsupported,
   wires_only_the_hosted_selection_contract,

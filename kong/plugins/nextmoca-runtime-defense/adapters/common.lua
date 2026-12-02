@@ -34,11 +34,14 @@ function Common.is_null(value)
   return value == nil or value == cjson.null
 end
 
--- True for a decoded JSON array. cjson decodes `{}` and `[]` to the same
--- empty table, so an empty object also counts as an empty array.
+-- True for a decoded JSON array. Decoded arrays carry cjson's array marker,
+-- which tells an empty `[]` apart from an empty `{}`.
 function Common.is_array(value)
   if type(value) ~= "table" or value == cjson.null then
     return false
+  end
+  if next(value) == nil and cjson.array_mt then
+    return getmetatable(value) == cjson.array_mt
   end
   local count = 0
   for key in pairs(value) do

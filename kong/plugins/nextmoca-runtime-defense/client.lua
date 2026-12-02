@@ -58,6 +58,15 @@ function Client.wire_request(config, parsed, request_id)
       text = record.text,
     }
   end
+  for _, instruction in ipairs(parsed.instructions or {}) do
+    records[#records + 1] = {
+      id = instruction.id,
+      kind = instruction.kind,
+      source = instruction.source,
+      source_kind = instruction.source_kind,
+      text = instruction.text,
+    }
+  end
 
   return {
     request_id = request_id,
@@ -121,6 +130,7 @@ function Client.decode_response(status, headers, raw, expected_request_id)
     tokens_saved = body.tokens_saved,
     engine_latency_ms = body.engine_latency_ms,
     selected = body.selected or {},
+    instructions = type(body.instructions) == "table" and body.instructions or {},
   }, nil
 end
 
@@ -163,6 +173,17 @@ function Client:select(parsed, request_id)
     local err = new_error("transport", "Next Moca request failed: " .. tostring(transport_err))
     self.breaker:report(err.class)
     return nil, err
+  end
+
+  if response.status == 400 and #(parsed.instructions or {}) > 0 and #parsed.records > 0
+    and type(response.body) == "string" and response.body:find("unknown_record_kind", 1, true) then
+    -- A service older than the instruction record kind rejects the whole call;
+    -- the context records are sent again without the instruction records.
+    return self:select({
+      task_prompt = parsed.task_prompt,
+      records = parsed.records,
+      instructions = {},
+    }, request_id)
   end
 
   local decoded, decode_err = Client.decode_response(response.status, response.headers, response.body, request_id)

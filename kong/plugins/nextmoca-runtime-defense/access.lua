@@ -109,13 +109,16 @@ function Access.run(pdk, config, select_client)
   if not parsed.supported then
     return unsupported(pdk, config, parsed.reason)
   end
-  if adapter.candidate_count(parsed) == 0 then
+  if adapter.candidate_count(parsed) == 0 and #(parsed.instructions or {}) == 0 then
     record_receipt(pdk, adapter.name, "pass", "no_candidate_context", nil)
     return nil
   end
 
   local response, selection_err = select_client:select(parsed, request_id(pdk))
   local decision = Policy.decide(config, raw_body, parsed, response, selection_err)
+  if not selection_err then
+    decision = Policy.apply_instructions(config, raw_body, parsed, response, decision)
+  end
   return delivery(pdk, config, decision, response, adapter.name)
 end
 

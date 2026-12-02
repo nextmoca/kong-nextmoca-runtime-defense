@@ -5,38 +5,68 @@ local Adapter = {
   OMITTED_CONTEXT_MARKER = "[Next Moca omitted nonessential context for this request.]",
 }
 
-local candidate_roles = {
-  user = true,
-  assistant = true,
-  tool = true,
-}
-
+-- System and developer messages are sent as instruction records instead.
 local source_kinds = {
   user = "user",
   assistant = "unknown",
   tool = "tool",
+  ["function"] = "tool",
 }
 
 local record_kinds = {
   user = "user_input",
   assistant = "llm_response",
   tool = "tool_result",
+  ["function"] = "tool_result",
+}
+
+local instruction_roles = {
+  system = true,
+  developer = true,
 }
 
 local function unsupported(reason)
   return { supported = false, reason = reason, adapter = Adapter }, nil
 end
 
-local function record_for(index, message)
-  local role = message.role
-  return {
-    id = "message-" .. index,
-    kind = record_kinds[role],
-    source = "openai.messages[" .. index .. "]",
-    source_kind = source_kinds[role],
-    text = message.content,
-    message_index = index,
-  }
+-- Returns the text entries of one message: the string content itself, or each
+-- `text` part of a content-part array. Null or absent content (an assistant
+-- turn that only carries tool_calls) and non-text parts yield no entries and
+-- are left unchanged.
+local function text_entries(index, message)
+  local content = message.content
+  if type(content) == "string" then
+    return {
+      {
+        id = "message-" .. index,
+        source = "openai.messages[" .. index .. "]",
+        path = { "messages", index, "content" },
+        text = content,
+      },
+    }, nil
+  end
+  if Common.is_null(content) then
+    return {}, nil
+  end
+  if not Common.is_array(content) then
+    return nil, "message_content_not_supported"
+  end
+
+  local entries = {}
+  for part_index, part in ipairs(content) do
+    if type(part) ~= "table" or Common.is_null(part) then
+      return nil, "invalid_content_part"
+    end
+    if part.type == "text" and type(part.text) == "string" then
+      entries[#entries + 1] = {
+        id = "message-" .. index .. "-part-" .. part_index,
+        source = "openai.messages[" .. index .. "].content[" .. part_index .. "]",
+        path = { "messages", index, "content", part_index, "text" },
+        text = part.text,
+      }
+    end
+  end
+  return entries, nil
 end
 
 function Adapter.parse(raw)
@@ -44,26 +74,36 @@ function Adapter.parse(raw)
   if not body then
     return nil, decode_err
   end
-  if type(body.messages) ~= "table" then
+  if type(body.messages) ~= "table" or Common.is_null(body.messages) then
     return unsupported("messages_not_supported")
   end
 
+  local message_entries = {}
   local task_index
+  local task_prompt
   for index, message in ipairs(body.messages) do
-    if type(message) ~= "table" or type(message.role) ~= "string" then
+    if type(message) ~= "table" or Common.is_null(message) or type(message.role) ~= "string" then
       return unsupported("invalid_message_shape")
     end
-    if message.role == "function" then
-      return unsupported("function_role_not_supported")
+    if not record_kinds[message.role] and not instruction_roles[message.role] then
+      return unsupported("unsupported_message_role")
     end
-    if type(message.content) == "table" then
-      return unsupported("content_parts_not_supported")
+    local entries, entries_err = text_entries(index, message)
+    if not entries then
+      return unsupported(entries_err)
     end
-    if type(message.content) ~= "string" then
-      return unsupported("non_string_content_not_supported")
-    end
-    if message.role == "user" and Common.has_text(message.content) then
-      task_index = index
+    message_entries[index] = entries
+
+    if message.role == "user" then
+      local fragments = {}
+      for _, entry in ipairs(entries) do
+        fragments[#fragments + 1] = entry.text
+      end
+      local text = Common.join_text(fragments)
+      if Common.has_text(text) then
+        task_index = index
+        task_prompt = text
+      end
     end
   end
 
@@ -71,21 +111,40 @@ function Adapter.parse(raw)
     return unsupported("task_not_found")
   end
 
+  -- Every user, assistant and tool text other than the task becomes a
+  -- candidate record, including tool results that follow the task.
   local records = {}
-  for index = 1, task_index - 1 do
-    local message = body.messages[index]
-    if candidate_roles[message.role] then
-      records[#records + 1] = record_for(index, message)
+  local instructions = {}
+  for index, message in ipairs(body.messages) do
+    local role = message.role
+    if instruction_roles[role] then
+      for _, entry in ipairs(message_entries[index]) do
+        Common.add_instruction(instructions, role, "openai_chat", entry.path, entry.text)
+      end
+    end
+    if index ~= task_index and record_kinds[role] then
+      for _, entry in ipairs(message_entries[index]) do
+        records[#records + 1] = {
+          id = entry.id,
+          kind = record_kinds[role],
+          source = entry.source,
+          source_kind = source_kinds[role],
+          text = entry.text,
+          path = entry.path,
+        }
+      end
     end
   end
 
+  Common.add_tool_descriptions(instructions, body, "openai_chat")
   return {
     supported = true,
     adapter = Adapter,
     body = body,
-    task_prompt = body.messages[task_index].content,
+    task_prompt = task_prompt,
     task_index = task_index,
     records = records,
+    instructions = instructions,
   }, nil
 end
 
@@ -100,18 +159,7 @@ function Adapter.rewrite_selected(parsed, excerpts)
   if type(excerpts) ~= "table" then
     return nil, "invalid_excerpts"
   end
-
-  local rewritten = Common.deep_copy(parsed.body)
-  for _, record in ipairs(parsed.records) do
-    local excerpt = excerpts[record.id]
-    if Common.has_text(excerpt) then
-      rewritten.messages[record.message_index].content = excerpt
-    else
-      rewritten.messages[record.message_index].content = Adapter.OMITTED_CONTEXT_MARKER
-    end
-  end
-
-  return Common.encode(rewritten)
+  return Common.rewrite_records(parsed, excerpts, Adapter.OMITTED_CONTEXT_MARKER)
 end
 
 function Adapter.rewrite_single_candidate(parsed, rendered_context)

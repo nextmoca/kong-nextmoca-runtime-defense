@@ -13,7 +13,9 @@ The repository contains no Next Moca selection, scanning, quarantine, or policy 
 | `anthropic_messages` | Anthropic Messages `system` and `messages` | When Anthropic-specific signals are present |
 | `gemini_generate_content` | Gemini GenerateContent `contents` | When `contents` is present |
 
-`auto` refuses ambiguous bodies. For plain `user`/`assistant` message arrays that could be OpenAI or Anthropic, choose an explicit adapter. The plugin rewrites text-only candidate context; requests containing multimodal, file, image, binary, or control blocks that it cannot round-trip are passed through or blocked according to `unsupported_shape`.
+`auto` refuses ambiguous bodies. For plain `user`/`assistant` message arrays that could be OpenAI or Anthropic, choose an explicit adapter.
+
+The latest user turn that contains text is the task. Earlier and later conversation text and tool or function results, including tool results that follow the latest user turn in an agent loop, are sent to Next Moca as candidate records. System and developer instructions, tool definitions, images, files, tool-call arguments, provider-hosted server tool results on Anthropic, and reasoning or thinking content are delivered unchanged and are not screened. Malformed bodies are passed through or blocked according to `unsupported_shape`. [Compatibility](docs/COMPATIBILITY.md) lists the screened fields for each adapter.
 
 ## Install
 
@@ -83,7 +85,7 @@ make lint
 make smoke
 ```
 
-`make smoke` launches a local Kong Gateway, a fake hosted Select endpoint, and an echo upstream. It verifies the full gateway path for OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and native Gemini GenerateContent: selected text reaches the upstream, omitted candidates do not, and the response carries the correct adapter receipt headers. It does not call an external model or the production Next Moca API.
+`make smoke` launches a local Kong Gateway, a fake hosted Select endpoint, and an echo upstream. It verifies the full gateway path for OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and native Gemini GenerateContent, including a tool-call loop for each: selected text reaches the upstream, omitted candidates do not, and the response carries the correct adapter receipt headers. It does not call an external model or the production Next Moca API.
 
 To exercise the real hosted `quarantine` and `enforce` delivery paths against
 disposable local Kong and echo-upstream containers, run:

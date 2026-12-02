@@ -9,6 +9,14 @@ local known_adapters = {
   gemini_generate_content = "kong.plugins.nextmoca-runtime-defense.adapters.gemini_generate_content",
 }
 
+-- Content part types that only OpenAI Chat Completions uses.
+local openai_only_part_types = {
+  image_url = true,
+  input_audio = true,
+  file = true,
+  refusal = true,
+}
+
 local function has_openai_signals(messages)
   for _, message in ipairs(messages) do
     if type(message) == "table" then
@@ -17,6 +25,13 @@ local function has_openai_signals(messages)
       end
       if message.tool_calls ~= nil or message.tool_call_id ~= nil or message.function_call ~= nil then
         return true
+      end
+      if type(message.content) == "table" then
+        for _, part in ipairs(message.content) do
+          if type(part) == "table" and openai_only_part_types[part.type] then
+            return true
+          end
+        end
       end
     end
   end
@@ -30,6 +45,32 @@ local function has_anthropic_signals(body)
   for _, message in ipairs(body.messages or {}) do
     if type(message) == "table" and type(message.content) == "table" then
       return true
+    end
+  end
+  return false
+end
+
+-- Content part types that OpenAI Chat Completions also uses. Any other block
+-- type (tool_use, tool_result, thinking, ...) only appears in Anthropic bodies.
+local openai_part_types = {
+  text = true,
+  image_url = true,
+  input_audio = true,
+  file = true,
+  refusal = true,
+}
+
+local function has_anthropic_only_signals(body)
+  if body.system ~= nil then
+    return true
+  end
+  for _, message in ipairs(body.messages or {}) do
+    if type(message) == "table" and type(message.content) == "table" then
+      for _, block in ipairs(message.content) do
+        if type(block) == "table" and not openai_part_types[block.type] then
+          return true
+        end
+      end
     end
   end
   return false
@@ -99,8 +140,11 @@ function Registry.detect(raw, configured_name)
   if anthropic and not openai then
     return "anthropic_messages", nil
   end
-  if openai and anthropic then
-    return nil, "ambiguous_messages_shape"
+  -- OpenAI roles, tool_calls and OpenAI part types never appear in Anthropic
+  -- messages, so content-part arrays alone do not make an OpenAI body
+  -- ambiguous.
+  if openai and anthropic and not has_anthropic_only_signals(body) then
+    return "openai_chat", nil
   end
   return nil, "ambiguous_messages_shape"
 end
